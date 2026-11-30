@@ -8,11 +8,13 @@ from backend.app.schemas import (
     ProcessProductRequest,
     ProcessProductResponse
 )
+from backend.app.schemas_conversation import ConversationRequest, ConversationStartRequest
 from backend.app.database import ProductRepository
 from backend.app.services.nlp_service import NLPService
 from backend.app.services.vision_service import VisionService
 from backend.app.services.pricing_service import PricingService
 from backend.app.services.orchestrator import ProductPipelineOrchestrator
+from backend.app.services.conversation_service import ConversationService
 from backend.app.config import settings
 
 router = APIRouter(prefix="/api/products", tags=["AI Integration Layer (Orchestration & Services)"])
@@ -75,7 +77,7 @@ def process_voice_and_update_product(id: str, request: VoiceProcessingRequest):
                 "description_hindi": "कारीगर द्वारा निर्मित पारंपरिक हस्तशिल्प।",
                 "category": "Handicrafts & Decor",
                 "material": "Natural Artisan Material",
-                "image_url": "https://images.unsplash.com/photo-1590736969955-71cc94801759",
+                "image_url": "https://images.unsplash.com/photo-1558618666-fcd25c85cd64",
                 "status": "processing",
                 "tags": []
             }
@@ -141,6 +143,12 @@ def enhance_product_image(id: str, request: EnhanceImageRequest = None):
 
     product["enhanced_image_url"] = ai_result["enhanced_image_url"]
     updated = ProductRepository.save(product)
+    # Return quality diagnostics to the wizard without persisting transient metadata in SQLite.
+    updated["original_image_url"] = ai_result.get("original_image_url")
+    updated["processing_steps"] = ai_result.get("processing_steps", [])
+    updated["enhancements_applied"] = ai_result.get("enhancements_applied", [])
+    updated["quality_analysis"] = (ai_result.get("metadata") or {}).get("quality_analysis", {})
+    updated["confidence_score"] = ai_result.get("confidence_score")
     updated["ai_mode"] = _ai_mode("Simulated demo image enhancement" if settings.MOCK_AI else "Live image enhancement")
     return updated
 
@@ -163,7 +171,7 @@ def generate_product_catalogue(id: str, request: GenerateCatalogueRequest = None
                 "description_hindi": "कारीगर द्वारा निर्मित पारंपरिक हस्तशिल्प।",
                 "category": "Handicrafts & Decor",
                 "material": "Natural Artisan Material",
-                "image_url": "https://images.unsplash.com/photo-1590736969955-71cc94801759",
+                "image_url": "https://images.unsplash.com/photo-1558618666-fcd25c85cd64",
                 "status": "ready",
                 "tags": []
             }
@@ -223,7 +231,61 @@ def calculate_product_price(id: str, request: PricingRequest = None):
 
     product["suggested_price_min"] = ai_result.get("suggested_price_min")
     product["suggested_price_max"] = ai_result.get("suggested_price_max")
+    # AI updates recommendations only; an artisan-selected final price is never overwritten.
 
     updated = ProductRepository.save(product)
     updated["ai_mode"] = _ai_mode("Simulated demo pricing" if settings.MOCK_AI else "Live pricing service")
     return updated
+
+
+# ============================================================
+# STAGE C: Multi-Turn Conversation Endpoints
+# ============================================================
+
+@router.post("/conversation/start")
+def start_conversation(request: ConversationStartRequest = None):
+    """
+    POST /api/products/conversation/start
+    Start a new multi-turn conversation for product creation.
+    Accepts product_id, artisan_id, and language as JSON body fields.
+    Returns session_id and first question in the selected language.
+    """
+    product_id = (request.product_id if request else None) or "new"
+    artisan_id = (request.artisan_id if request else None) or "art-001"
+    language = (request.language if request else None) or "hi"
+    result = ConversationService.start_conversation(product_id=product_id, artisan_id=artisan_id, language=language)
+    if "error" in result:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result["error"])
+    return result
+
+
+@router.post("/conversation/continue")
+def continue_conversation(request: ConversationRequest):
+    """
+    POST /api/products/conversation/continue
+    Continue an existing conversation with artisan's response.
+    Expects: {"session_id": "...", "transcript": "...", "language": "hi"}
+    """
+    session_id = request.session_id
+    transcript = request.transcript
+    language = request.language
+
+    if not session_id or not transcript:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="session_id and transcript required")
+
+    result = ConversationService.continue_conversation(session_id=session_id, transcript=transcript, language=language)
+    if "error" in result:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result["error"])
+    return result
+
+
+@router.get("/conversation/{session_id}")
+def get_conversation(session_id: str):
+    """
+    GET /api/products/conversation/{session_id}
+    Retrieve conversation session state.
+    """
+    session = ConversationService.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    return session

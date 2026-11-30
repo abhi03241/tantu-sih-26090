@@ -235,14 +235,22 @@ def update_product(id: str, payload: ProductUpdate):
 def publish_product(id: str):
     """
     PATCH /api/products/{id}/publish
-    Publishes a product (transitions status from draft/ready -> published).
+    Publishes a product (transitions status from ready -> published).
     Makes the product visible on buyer marketplace feeds.
+    Strictly forbids publishing incomplete draft/processing products.
     """
     existing = ProductRepository.get_by_id(id)
     if not existing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Product with ID '{id}' not found"
+        )
+
+    current_status = existing.get("status", "draft")
+    if current_status not in ("ready", "published"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot publish product in '{current_status}' status. Product must be in 'ready' status before publishing."
         )
 
     existing["status"] = "published"

@@ -9,8 +9,8 @@ This document tracks team member status, backend readiness, and integration cont
 * **Current Branch**: `feature/A-backend`
 * **Latest Commit Hash**: `3bb68f930d8af226c342b3fa20c03359b52d6baf`
 * **Latest Commit Message**: `test: validate integrated TANTU workflow`
-* **Backend Status**: **`INTEGRATED & REBRANDED FOR DEMO`** — Core architecture, SQLite database persistence, REST API routes, AI service abstraction layer, full artisan processing flow, and ShilpVani user-facing rebranding are fully implemented, integrated, and verified.
-* **Test Results**: **`34/34 PASSED (0 Failed)`** (`tests/test_api.py`, `tests/test_integration.py`, `tests/test_vision.py`).
+* **Backend Status**: **`VERIFIED & CONVERSATION WORKFLOW FIXED`** — Core architecture, SQLite database persistence, REST API routes, stateful Gemini conversation pipeline, lifecycle enforcement (draft -> processing -> ready -> published), and ShilpVani user-facing rebranding are fully implemented, integrated, and verified.
+* **Test Results**: **`46/46 PASSED (0 Failed)`** (`tests/test_conversation_workflow.py`, `tests/test_integration.py`, `tests/test_vision.py`).
 * **Mock AI Mode**: **`MOCK_AI=true` fully working**. Guarantees 100% demo resilience during live SIH evaluation without external API keys.
 
 ### 2026-09-06 — Backend Integration Audit (A)
@@ -44,6 +44,31 @@ This document tracks team member status, backend readiness, and integration cont
 * **Integrated commits**: P `d72af52`, `976593e`; M `b92cc31`, `453946d`, `ae745db`; R `8cca92e`, `2f395b7`; S `7fb2bb9`, `e61ae72`, `be879aa`; Parth `0cd52e9`.
 * **Rebranding**: Successfully integrated user-facing TANTU → ShilpVani / शिल्पवाणी rebranding across UI headers, title tags, language selector, `ShilpVaniLogo.jsx`, and constants. Internal storage keys and technical contracts preserved.
 * **Build & Tests**: `npm run build` passed (1610 modules, 0 errors). Backend & integration unittest suite: **34/34 passed** (0 failed, 0 skipped).
+
+### 2026-12-01 — Critical Product Creation Workflow & Conversation Bug Fix (A)
+
+* **Root Cause 1: "Something went wrong" Crash**:
+  - React `AddProductWizard.jsx` was iterating over `extractedFields` using `Object.entries(extractedFields).map(([key, value]) => <span>{value}</span>)`.
+  - The NLP/Conversation pipeline returns metadata such as `field_provenance` (a nested dictionary of objects) and `tags` (an array).
+  - React threw an uncaught runtime exception (`Objects are not valid as a React child`), which was caught by `ErrorBoundary.jsx`, displaying the generic `"Something went wrong"` screen.
+  - In addition, the Gemini model in `ai/nlp/service.py` was defaulting to `gemini-1.5-flash` which returned HTTP 404 on Google AI API.
+* **Root Cause 2: Product Auto-Listing Bug**:
+  - `ConversationService._save_product` was writing `status = "ready"` to SQLite as soon as conversational Q&A completed, before image enhancement, pricing, or review.
+  - `MyProductsList.jsx` lacked separation between published and draft products, displaying drafts with a misleading "X शिल्प कैटलॉग में प्रकाशित हैं" counter.
+* **Fixes Implemented**:
+  1. **Strict Field Sanitation**: `ConversationService._merge_extracted_fields` now strips `field_provenance` and routes it to `uncertain_fields`. Only displayable string fields (`title`, `category`, `material`, `production_time`, `dimensions`, `story`, `tags`) are retained in `extracted_fields`.
+  2. **Defensive React Rendering**: `AddProductWizard.jsx` now filters out metadata keys and safely stringifies any non-primitive value, completely eliminating the ErrorBoundary crash.
+  3. **Strict Product Lifecycle**: `_save_product` now strictly preserves existing `status = "draft"`. Status only advances to `ready` upon successful completion of the full AI pipeline (`process_product_pipeline`), and only transitions to `published` upon explicit artisan confirmation (`PATCH /api/products/{id}/publish`). Direct draft publishing returns `409 Conflict`.
+  4. **Contract Synchronization**: `POST /api/products/conversation/start` and `continue` now use strict Pydantic models (`ConversationStartRequest`, `ConversationRequest`) matching the frontend's JSON body contract.
+  5. **Multilingual Voice Q&A**: Added localized questions in Hindi, English, Bengali, Marathi, Assamese, Tamil, and Telugu so artisans hear and see questions in their selected language.
+  6. **Session & Refresh Persistence**: Active conversation sessions persist in `sessionStorage` and survive browser page refresh and temporary navigation.
+  7. **Artisan Dashboard Draft Separation**: Added tabbed navigation (`प्रकाशित` vs `ड्राफ्ट / प्रोसेसिंग`) with color-coded status badges in `MyProductsList.jsx`.
+  8. **Gemini Configuration**: Updated model to `gemini-3-flash-preview` with timeout and 429 quota handling gracefully falling back to deterministic heuristic NLP.
+* **Verification**:
+  - New test suite `tests/test_conversation_workflow.py`: **12/12 PASSED (100%)**.
+  - Integration suite `tests/test_integration.py`: **8/8 PASSED (100%)**.
+  - Vision suite `tests/test_vision.py`: **18/18 PASSED (100%)**.
+  - Frontend production build (`vite build`): **SUCCESS (0 errors)**.
 
 
 ---

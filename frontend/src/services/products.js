@@ -328,5 +328,26 @@ export const productService = {
       // items; newly created drafts/processing records must remain private.
       return items.filter(product => !product.status || product.status === 'published');
     }
+  },
+
+  // Conversation API: Start a new multi-turn conversation
+  async startConversation(productId, artisanId = 'art-001', language = 'hi') {
+    return request('/api/products/conversation/start', {
+      method: 'POST',
+      body: JSON.stringify({ product_id: productId, artisan_id: artisanId, language })
+    });
+  },
+
+  // Conversation API: Continue an existing conversation
+  async continueConversation(sessionId, transcript, language = 'hi') {
+    return request('/api/products/conversation/continue', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, transcript, language })
+    });
+  },
+
+  // Conversation API: Get session state
+  async getConversation(sessionId) {
+    return request(`/api/products/conversation/${sessionId}`);
   }
 };

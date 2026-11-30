@@ -3,6 +3,7 @@ import { AppProvider, useApp } from './context/AppContext';
 import Header from './components/common/Header';
 import BottomNav from './components/common/BottomNav';
 import Toast from './components/common/Toast';
+import ErrorBoundary from './components/common/ErrorBoundary';
 import LanguageSelection from './components/artisan/LanguageSelection';
 import ArtisanHome from './components/artisan/ArtisanHome';
 import AddProductWizard from './components/artisan/AddProductWizard';
@@ -90,7 +91,9 @@ function MainAppShell() {
 export default function App() {
   return (
     <AppProvider>
-      <MainAppShell />
+      <ErrorBoundary>
+        <MainAppShell />
+      </ErrorBoundary>
     </AppProvider>
   );
 }

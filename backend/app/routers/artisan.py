@@ -9,14 +9,16 @@ router = APIRouter(prefix="/api/artisan", tags=["Artisan Dashboard"])
 
 @router.get("/products", response_model=List[ProductResponse])
 def get_artisan_products(
-    artisan_id: Optional[str] = Query("art-001", description="Artisan ID (defaults to demo artisan art-001)")
+    artisan_id: Optional[str] = Query("art-001", description="Artisan ID (defaults to demo artisan art-001)"),
+    status: Optional[str] = Query(None, description="Optional status filter (e.g. published, draft, ready)")
 ):
     """
     GET /api/artisan/products
     Retrieves list of products cataloged by a specific artisan.
+    Supports optional status filtering (draft, processing, ready, published, failed).
     Used by Team Member P's mobile app for the Artisan Dashboard catalog view.
     """
-    products = ProductRepository.get_all(artisan_id=artisan_id)
+    products = ProductRepository.get_all(artisan_id=artisan_id, status=status)
     return products
 
 

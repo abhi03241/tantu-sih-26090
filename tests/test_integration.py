@@ -7,11 +7,13 @@ import os
 import io
 import unittest
 from PIL import Image
+from tests import test_support  # noqa: F401 - configure isolated paths before app import
 from fastapi.testclient import TestClient
 
 # Add project root to PYTHONPATH
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from backend.app.config import settings
 from backend.app.main import app
 from backend.app.database import init_db
 from backend.app.seed_data import seed_demo_data
@@ -198,8 +200,9 @@ class TestTantuIntegrationPipeline(unittest.TestCase):
     def test_06_mock_results_are_labelled(self):
         pricing = self.client.post("/api/pricing/estimate", json={"category": "Bamboo", "material": "Bamboo"})
         self.assertEqual(pricing.status_code, 200)
-        self.assertEqual(pricing.json()["ai_mode"]["mode"], "mock")
-        self.assertTrue(pricing.json()["ai_mode"]["is_simulated"])
+        expected_mode = "mock" if settings.MOCK_AI else "real"
+        self.assertEqual(pricing.json()["ai_mode"]["mode"], expected_mode)
+        self.assertEqual(pricing.json()["ai_mode"]["is_simulated"], settings.MOCK_AI)
 
     def test_07_partial_failure_resilience(self):
         """

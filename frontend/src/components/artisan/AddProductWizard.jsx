@@ -8,7 +8,8 @@ import confetti from 'canvas-confetti';
 import {
   Camera, Upload, Trash2, RefreshCw, Mic, MicOff, Sparkles, Check, CheckCircle2,
   ArrowRight, ArrowLeft, RotateCcw, Volume2, Edit3, Image as ImageIcon,
-  Save, AlertCircle, Layers, Ruler, Clock, Heart, FileText, X
+  Save, AlertCircle, Layers, Ruler, Clock, Heart, FileText, X, MessageSquare,
+  HelpCircle, Shield, TrendingUp, Tag, List, ChevronDown, ChevronUp
 } from 'lucide-react';
 
 export default function AddProductWizard() {
@@ -16,11 +17,23 @@ export default function AddProductWizard() {
 
   // Wizard Steps:
   // 1 = Photo (Checkpoint 3)
-  // 2 = Voice / Text Input (Checkpoint 4)
+  // 2 = Voice / Text Input - Conversation Mode (Checkpoint 4)
   // 3 = AI Processing (Checkpoint 5)
-  // 4 = Catalogue Review (Checkpoint 6)
+  // 4 = Catalogue Review with Provenance & Pricing (Checkpoint 6)
   // 5 = Published / Saved Celebration
   const [currentStep, setCurrentStep] = useState(1);
+
+  // Required fields for conversation (matches backend)
+  const REQUIRED_FIELDS = ["title", "category", "material", "production_time"];
+  const FIELD_LABELS = {
+    title: "नाम",
+    category: "श्रेणी",
+    material: "सामग्री",
+    production_time: "निर्माण समय",
+    dimensions: "माप",
+    story: "कहानी",
+    tags: "टैग"
+  };
 
   // CHECKPOINT 3: PHOTO STATE
   const [photoUrl, setPhotoUrl] = useState('');
@@ -30,15 +43,20 @@ export default function AddProductWizard() {
   const fileInputRef = useRef(null);    // gallery — no capture hint
   const cameraInputRef = useRef(null);  // camera — capture="environment" for mobile
 
-  // CHECKPOINT 4: VOICE & TEXT FALLBACK STATE
+  // CHECKPOINT 4: CONVERSATION STATE (replaces old voice/text state)
+  const [conversationSession, setConversationSession] = useState(null);
+  const [conversationHistory, setConversationHistory] = useState([]);
+  const [currentQuestion, setCurrentQuestion] = useState('');
+  const [extractedFields, setExtractedFields] = useState({});
+  const [missingFields, setMissingFields] = useState([]);
+  const [uncertainFields, setUncertainFields] = useState({});
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
-  // Empty by default so the workflow never presents a simulated transcript as
-  // if it came from the artisan's microphone. Demo samples populate this explicitly.
   const [transcript, setTranscript] = useState('');
   const [textFallback, setTextFallback] = useState('');
   const [inputMode, setInputMode] = useState('voice'); // 'voice' | 'text'
   const [voiceError, setVoiceError] = useState('');
+  const [conversationLoading, setConversationLoading] = useState(false);
   const speechRecognitionRef = useRef(null);
   const timerRef = useRef(null);
 
@@ -56,17 +74,61 @@ export default function AddProductWizard() {
   const [generatedProduct, setGeneratedProduct] = useState(null);
   const [rawMaterialCost, setRawMaterialCost] = useState('300');
   const [laborHours, setLaborHours] = useState('16');
+  const [finalPrice, setFinalPrice] = useState('');
   const [viewEnhanced, setViewEnhanced] = useState(true);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editFormData, setEditFormData] = useState({});
   const [lastAction, setLastAction] = useState('publish'); // 'publish' | 'saved'
+  const [showProvenance, setShowProvenance] = useState(false);
+  const [showPricingBreakdown, setShowPricingBreakdown] = useState(false);
 
   useEffect(() => {
+    // Restore any active conversation session from sessionStorage on page reload
+    try {
+      const saved = sessionStorage.getItem('shilpvani_active_conversation');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed.session && parsed.session.session_id && parsed.currentStep === 2) {
+          setConversationSession(parsed.session);
+          setConversationHistory(parsed.history || parsed.session.history || []);
+          setCurrentQuestion(parsed.currentQuestion || parsed.session.question || '');
+          setExtractedFields(parsed.extractedFields || parsed.session.extracted || {});
+          setMissingFields(parsed.missingFields || parsed.session.missing || []);
+          setUncertainFields(parsed.uncertainFields || parsed.session.uncertain || {});
+          if (parsed.photoUrl) setPhotoUrl(parsed.photoUrl);
+          setCurrentStep(2);
+        }
+      }
+    } catch (e) {
+      console.warn("Failed to restore conversation session:", e);
+    }
+
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
-      if (speechRecognitionRef.current) speechRecognitionRef.current.stop();
+      if (speechRecognitionRef.current) {
+        try { speechRecognitionRef.current.stop(); } catch (_) {}
+        speechRecognitionRef.current = null;
+      }
     };
   }, []);
+
+  // Sync active conversation state to sessionStorage
+  useEffect(() => {
+    if (conversationSession && conversationSession.session_id && currentStep === 2) {
+      try {
+        sessionStorage.setItem('shilpvani_active_conversation', JSON.stringify({
+          session: conversationSession,
+          history: conversationHistory,
+          photoUrl,
+          currentStep,
+          currentQuestion,
+          extractedFields,
+          missingFields,
+          uncertainFields
+        }));
+      } catch (e) {}
+    }
+  }, [conversationSession, conversationHistory, photoUrl, currentStep, currentQuestion, extractedFields, missingFields, uncertainFields]);
 
   // -------------------------------------------------------------
   // CHECKPOINT 3: PHOTO HANDLING
@@ -134,6 +196,7 @@ export default function AddProductWizard() {
   };
 
   const handleRemovePhoto = () => {
+    try { sessionStorage.removeItem('shilpvani_active_conversation'); } catch (_) {}
     setSelectedFile(null);
     setPhotoUrl('');
     setPhotoError('कृपया आगे बढ़ने के लिए एक फोटो चुनें या अपलोड करें।');
@@ -145,13 +208,72 @@ export default function AddProductWizard() {
       return;
     }
     setPhotoError('');
-    setCurrentStep(2);
-    speakText("अब बोलकर या लिखकर अपने उत्पाद के बारे में बताएं।");
+    startConversation();
   };
 
   // -------------------------------------------------------------
-  // CHECKPOINT 4: VOICE & TEXT HANDLING
+  // CHECKPOINT 4: CONVERSATION MODE - Multi-turn artisan conversation
   // -------------------------------------------------------------
+  const startConversation = async () => {
+    if (conversationLoading) return;
+    setConversationLoading(true);
+    setVoiceError('');
+    try {
+      // First create a private product record with the photo in DRAFT status
+      const baseProduct = {
+        title: 'Draft Product',
+        description_english: '',
+        description_hindi: '',
+        category: '',
+        material: '',
+        dimensions: null,
+        production_time: null,
+        tags: [],
+        story: null,
+        image_url: photoUrl,
+        artisan_id: artisanProfile.id,
+        artisan_name: artisanProfile.name,
+        location: artisanProfile.location,
+        status: PRODUCT_STATUSES.DRAFT
+      };
+
+      const processingProduct = await productService.createProduct(baseProduct);
+      const productId = processingProduct.id;
+
+      // If user selected a local file, upload it immediately
+      let currentImageUrl = photoUrl;
+      if (selectedFile) {
+        try {
+          const uploaded = await productService.uploadImage(productId, selectedFile);
+          if (uploaded && uploaded.image_url) {
+            currentImageUrl = uploaded.image_url;
+            setPhotoUrl(currentImageUrl);
+          }
+        } catch (uploadErr) {
+          console.warn("Image upload warning:", uploadErr);
+        }
+      }
+
+      // Start conversation session with the product ID and artisan's language
+      const session = await productService.startConversation(productId, artisanProfile.id, language);
+
+      setConversationSession(session);
+      setConversationHistory(session.history || []);
+      setCurrentQuestion(session.question);
+      setExtractedFields(session.extracted || {});
+      setMissingFields(session.missing || []);
+      setUncertainFields(session.uncertain || {});
+
+      setCurrentStep(2);
+      speakText(session.question || "अपने शिल्प के बारे में बताना शुरू करें।");
+    } catch (err) {
+      console.error("Start conversation error:", err);
+      setVoiceError("बातचीत शुरू करने में समस्या आई। कृपया पुनः प्रयास करें।");
+    } finally {
+      setConversationLoading(false);
+    }
+  };
+
   const handleToggleRecord = () => {
     setVoiceError('');
     if (isRecording) {
@@ -174,40 +296,52 @@ export default function AddProductWizard() {
         setRecordingSeconds(prev => prev + 1);
       }, 1000);
 
-      // Web Speech API
+      // Reuse existing recognition instance if still valid, to avoid re-prompting for mic permission
       const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (SpeechRecognition) {
         try {
-          const recognition = new SpeechRecognition();
-          recognition.continuous = true;
-          recognition.interimResults = true;
-          const langObj = LANGUAGES.find(l => l.code === language);
-          recognition.lang = langObj ? langObj.locale : (language === 'en' ? 'en-IN' : 'hi-IN');
+          // Only create a new SpeechRecognition instance if we don't already have one
+          if (!speechRecognitionRef.current) {
+            const recognition = new SpeechRecognition();
+            recognition.continuous = true;
+            recognition.interimResults = true;
+            const langObj = LANGUAGES.find(l => l.code === language);
+            recognition.lang = langObj ? langObj.locale : (language === 'en' ? 'en-IN' : 'hi-IN');
 
-          recognition.onresult = (event) => {
-            let current = '';
-            for (let i = 0; i < event.results.length; i++) {
-              current += event.results[i][0].transcript;
-            }
-            if (current) {
-              setTranscript(current);
-            }
-          };
+            recognition.onresult = (event) => {
+              let current = '';
+              for (let i = 0; i < event.results.length; i++) {
+                current += event.results[i][0].transcript;
+              }
+              if (current) {
+                setTranscript(current);
+              }
+            };
 
-          recognition.onerror = (err) => {
-            console.warn("Speech recognition error:", err);
-            setIsRecording(false);
-            clearInterval(timerRef.current);
-            const message = err.error === 'not-allowed'
-              ? 'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र सेटिंग्स में अनुमति दें या नीचे लिखें।'
-              : err.error === 'no-speech'
-                ? 'कोई आवाज़ नहीं मिली। फिर से बोलें या नीचे लिखें।'
-                : 'आवाज़ पहचान में समस्या हुई। कृपया फिर से प्रयास करें या नीचे लिखें।';
-            setVoiceError(message);
-          };
+            recognition.onerror = (err) => {
+              console.warn("Speech recognition error:", err);
+              setIsRecording(false);
+              clearInterval(timerRef.current);
+              const message = err.error === 'not-allowed'
+                ? 'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र सेटिंग्स में अनुमति दें या नीचे लिखें।'
+                : err.error === 'no-speech'
+                  ? 'कोई आवाज़ नहीं मिली। फिर से बोलें या नीचे लिखें।'
+                  : 'आवाज़ पहचान में समस्या हुई। कृपया फिर से प्रयास करें या नीचे लिखें।';
+              setVoiceError(message);
+            };
 
-          speechRecognitionRef.current = recognition;
-          recognition.start();
+            recognition.onend = () => {
+              // Auto-restart only if we're still in recording mode (continuous recording)
+              // This prevents the browser from silently stopping mid-session
+              if (isRecording) {
+                try { recognition.start(); } catch (_) {}
+              }
+            };
+
+            speechRecognitionRef.current = recognition;
+          }
+
+          speechRecognitionRef.current.start();
         } catch (e) {
           console.warn("Speech recognition failed:", e);
           setIsRecording(false);
@@ -226,67 +360,109 @@ export default function AddProductWizard() {
     }
   };
 
-  const effectiveNarrative = inputMode === 'text' ? textFallback : transcript;
+  const submitConversationResponse = async () => {
+    if (conversationLoading) return; // Prevent duplicate concurrent submissions
+    const responseText = inputMode === 'text' ? textFallback : transcript;
+    if (!responseText || !responseText.trim()) {
+      setVoiceError('कृपया कुछ बोलें या लिखें।');
+      return;
+    }
 
-  const handleProceedToAI = () => {
-    if (inputMode === 'voice' && !transcript.trim()) {
-      setVoiceError('पहले माइक से स्पष्ट विवरण बोलें, या लिखकर बताएं चुनें।');
+    if (!conversationSession) {
+      setVoiceError('सत्र नहीं मिला। कृपया पुनः प्रारंभ करें।');
       return;
     }
-    if (!effectiveNarrative || !effectiveNarrative.trim()) {
-      setVoiceError("कृपया बोलकर या लिखकर उत्पाद का कुछ विवरण दें।");
-      return;
-    }
+
+    setConversationLoading(true);
     setVoiceError('');
-    startAiProcessing();
+
+    try {
+      const result = await productService.continueConversation(
+        conversationSession.session_id,
+        responseText.trim(),
+        language
+      );
+
+      if (result.error && result.status === 'failed') {
+        setVoiceError(result.error);
+        return;
+      }
+
+      // Update session state
+      setConversationSession(result);
+      setConversationHistory(result.history || conversationHistory);
+
+      if (result.error) {
+        // Recoverable warning with active question
+        setVoiceError(result.error);
+      }
+
+      if (result.status === 'completed') {
+        // All fields collected - proceed to AI processing
+        setExtractedFields(result.extracted || {});
+        setMissingFields([]);
+        setUncertainFields(result.uncertain || {});
+        setCurrentQuestion(null);
+
+        // Store the product_id from session for next step
+        const productId = result.product_id || conversationSession.product_id;
+
+        // Start AI processing with the collected data
+        await startAiProcessingWithConversation(productId, result.extracted);
+      } else {
+        // Continue conversation - ask next question
+        setCurrentQuestion(result.question);
+        setExtractedFields(result.extracted || {});
+        setMissingFields(result.missing || []);
+        setUncertainFields(result.uncertain || {});
+
+        // Add assistant question to history
+        setConversationHistory(prev => [...prev, { role: 'assistant', content: result.question }]);
+
+        speakText(result.question);
+      }
+
+      // Clear input
+      setTranscript('');
+      setTextFallback('');
+    } catch (err) {
+      console.error("Continue conversation error:", err);
+      setVoiceError("प्रतिक्रिया भेजने में समस्या आई। आपके पिछले जवाब सुरक्षित हैं, कृपया पुनः प्रयास करें।");
+    } finally {
+      setConversationLoading(false);
+    }
   };
 
+  const effectiveNarrative = inputMode === 'text' ? textFallback : transcript;
+
   // -------------------------------------------------------------
-  // CHECKPOINT 5: AI PROCESSING PIPELINE
+  // CHECKPOINT 5: AI PROCESSING PIPELINE (with conversation data)
   // -------------------------------------------------------------
-  const startAiProcessing = async () => {
+  const startAiProcessingWithConversation = async (productId, conversationData) => {
     setCurrentStep(3);
     setAiError('');
     setAiProgress(10);
     speakText("ShilpVani AI आपके उत्पाद का विश्लेषण कर रहा है।");
 
-    const baseProduct = {
-      title: 'Handcrafted Artisan Craft',
-      description_english: effectiveNarrative,
-      description_hindi: effectiveNarrative,
-      category: 'Handicraft',
-      material: 'Natural Fiber',
-      dimensions: null,
-      production_time: null,
-      tags: [],
-      story: null,
-      image_url: photoUrl,
-      artisan_id: artisanProfile.id,
-      artisan_name: artisanProfile.name,
-      location: artisanProfile.location,
-      status: PRODUCT_STATUSES.PROCESSING
-    };
-
     try {
-      // The AI API updates a product in place, so create a contract-complete
-      // processing record first. This also gives the offline mock a real ID.
-      const processingProduct = await productService.createProduct(baseProduct);
-      const productId = processingProduct.id;
+      // Upload image if selected
       let imageUrl = photoUrl;
       if (selectedFile) {
         const uploaded = await productService.uploadImage(productId, selectedFile);
         imageUrl = uploaded.image_url;
-        baseProduct.image_url = imageUrl;
         setPhotoUrl(imageUrl);
       }
 
-      // Run the backend's single pipeline so the persisted lifecycle is
-      // draft -> processing -> ready rather than several unrelated writes.
-      // The backend performs the four stages as one real request, so the UI
-      // does not claim individual stages completed before the response arrives.
+      // Build transcript from conversation history
+      const fullTranscript = conversationHistory
+        .filter(h => h.role === 'user')
+        .map(h => h.content)
+        .join(' ');
+
+      // Run the backend's single pipeline with conversation data
       updateStage(1, 'in-progress');
       const processed = await productService.processProduct(productId, {
-        audio_transcript: effectiveNarrative,
+        audio_transcript: fullTranscript || effectiveNarrative,
         image_url: imageUrl,
         prompt: 'Clean studio backdrop with soft warm lighting',
         language,
@@ -300,15 +476,19 @@ export default function AddProductWizard() {
       setAiProgress(100);
       [1, 2, 3, 4].forEach((stageId) => updateStage(stageId, 'completed'));
 
+      // Merge conversation data with processed result
       const finalProduct = {
-        ...baseProduct,
+        ...conversationData,
         ...(processed.product || processed),
         id: processed.id || productId,
         status: processed.status || PRODUCT_STATUSES.READY,
         ai_mode: processed.ai_mode,
+        image_url: imageUrl,
+        enhanced_image_url: processed.enhanced_image_url || imageUrl,
         created_at: processed.product?.created_at || new Date().toISOString()
       };
 
+      setFinalPrice(finalProduct.final_price ? String(finalProduct.final_price) : '');
       setGeneratedProduct(finalProduct);
       setEditFormData(finalProduct);
 
@@ -319,6 +499,12 @@ export default function AddProductWizard() {
       console.error("AI Pipeline error:", err);
       setAiError("AI प्रसंस्करण के दौरान समस्या आई। कृपया पुनः प्रयास करें।");
     }
+  };
+
+  // Legacy function for backward compatibility (if needed)
+  const startAiProcessing = async () => {
+    if (!conversationSession) return;
+    await startAiProcessingWithConversation(conversationSession.product_id, extractedFields);
   };
 
   const updateStage = (stageId, status) => {
@@ -333,7 +519,8 @@ export default function AddProductWizard() {
   const handlePublish = async () => {
     try {
       await productService.publishProduct(generatedProduct.id);
-      refreshData();
+      sessionStorage.removeItem('shilpvani_active_conversation');
+      await refreshData();   // ← await so product list is updated before the user navigates to my-products
       setLastAction('publish');
       setCurrentStep(5);
 
@@ -355,9 +542,11 @@ export default function AddProductWizard() {
       const { status, ...savedFields } = generatedProduct;
       await productService.updateProduct(generatedProduct.id, {
         ...savedFields,
+        final_price: finalPrice.trim() ? Number(finalPrice) : null,
         status: status || PRODUCT_STATUSES.READY
       });
-      refreshData();
+      sessionStorage.removeItem('shilpvani_active_conversation');
+      await refreshData();   // ← await so product list is updated before the user navigates to my-products
       setLastAction('saved');
       setCurrentStep(5);
       showToast("कैटलॉग बाद के लिए सहेज लिया गया!", "info");
@@ -533,19 +722,105 @@ export default function AddProductWizard() {
       )}
 
       {/* =========================================================================
-          CHECKPOINT 4: VOICE RECORDING & TEXT FALLBACK
+          CHECKPOINT 4: MULTI-TURN CONVERSATION MODE
           ========================================================================= */}
       {currentStep === 2 && (
         <div>
           <div style={{ marginBottom: '18px' }}>
             <h2 className="wizard-title">{t('step2Voice')}</h2>
-            <p className="wizard-sub">बोलकर या लिखकर अपने शिल्प की कहानी और सामग्री बताएं</p>
+            <p className="wizard-sub">बातचीत के माध्यम से अपने शिल्प का पूरा विवरण दें</p>
           </div>
+
+          {/* Conversation Progress Indicator */}
+          <div style={{ marginBottom: '16px', padding: '12px', background: 'var(--vk-surface)', borderRadius: '12px', border: '1px solid var(--vk-hairline)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+              <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--vk-ink)' }}>बातचीत की प्रगति</span>
+              <span style={{ fontSize: '0.75rem', color: 'var(--vk-green)', fontWeight: 700 }}>
+                {missingFields.length === 0 ? 'पूर्ण' : `${REQUIRED_FIELDS.length - missingFields.length}/${REQUIRED_FIELDS.length} क्षेत्र पूर्ण`}
+              </span>
+            </div>
+            <div style={{ height: '6px', background: 'var(--vk-hairline)', borderRadius: '3px', overflow: 'hidden' }}>
+              <div style={{ height: '100%', background: 'var(--vk-green)', width: `${((REQUIRED_FIELDS.length - missingFields.length) / REQUIRED_FIELDS.length) * 100}%`, transition: 'width 0.3s ease' }} />
+            </div>
+          </div>
+
+          {/* Current Question from AI */}
+          {currentQuestion && (
+            <div style={{ marginBottom: '20px', padding: '16px', background: 'linear-gradient(135deg, var(--vk-green-wash) 0%, #E8F0E9 100%)', borderRadius: '16px', border: '1px solid var(--vk-green-light)' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
+                <div style={{ width: '36px', height: '36px', borderRadius: '50%', background: 'var(--vk-green)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                  <MessageSquare size={18} color="#FFFFFF" />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--vk-green)', textTransform: 'uppercase', marginBottom: '4px' }}>शिल्पवाणी पूछ रहा है</div>
+                  <p style={{ fontSize: '1rem', color: 'var(--vk-ink)', lineHeight: '1.5', fontWeight: 500 }}>{currentQuestion}</p>
+                </div>
+                <button
+                  onClick={() => speakText(currentQuestion)}
+                  style={{ background: 'rgba(255,255,255,0.8)', border: 'none', borderRadius: '8px', padding: '6px', color: 'var(--vk-green)' }}
+                  title="सुनें"
+                >
+                  <Volume2 size={18} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Extracted Fields Summary */}
+          {Object.keys(extractedFields).length > 0 && (
+            <div style={{ marginBottom: '16px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--vk-ink)' }}>पहचाने गए विवरण</span>
+                <button
+                  onClick={() => setShowProvenance(!showProvenance)}
+                  style={{ fontSize: '0.7rem', color: 'var(--vk-green)', background: 'none', border: 'none', display: 'flex', alignItems: 'center', gap: '4px' }}
+                >
+                  {showProvenance ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  <span>स्रोत देखें</span>
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                {Object.entries(extractedFields)
+                  .filter(([key, val]) => {
+                    if (['field_provenance', 'raw_transcript', 'detected_language', 'sentiment', 'narrative_type'].includes(key)) return false;
+                    if (val === null || val === undefined || val === '') return false;
+                    return true;
+                  })
+                  .map(([key, value]) => {
+                    const provenance = uncertainFields[key] || {};
+                    const displayVal = typeof value === 'object'
+                      ? (Array.isArray(value) ? value.join(', ') : '')
+                      : String(value || '');
+                    if (!displayVal) return null;
+                    return (
+                      <div key={key} style={{ background: '#FFFFFF', border: '1px solid var(--vk-hairline)', borderRadius: '10px', padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '140px', flex: 1 }}>
+                        <span style={{ fontSize: '0.65rem', fontWeight: 700, color: 'var(--vk-ink-soft)', textTransform: 'uppercase' }}>{FIELD_LABELS[key] || key}</span>
+                        <span style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--vk-ink)' }}>{displayVal}</span>
+                        {showProvenance && provenance && provenance.source && (
+                          <span style={{ fontSize: '0.6rem', color: (provenance.confidence || 0) > 0.7 ? 'var(--vk-green)' : 'var(--vk-gold)', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '3px' }}>
+                            <Shield size={10} />
+                            {provenance.source} ({Math.round((provenance.confidence || 0) * 100)}%)
+                          </span>
+                        )}
+                      </div>
+                    );
+                })}
+              </div>
+            </div>
+          )}
+
+          {voiceError && (
+            <div style={{ background: '#FEF3C7', border: '1px solid #F59E0B', color: '#92400E', padding: '10px 14px', borderRadius: '12px', fontSize: '0.82rem', marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <AlertCircle size={16} />
+              <span>{voiceError}</span>
+            </div>
+          )}
 
           {/* Voice / Text Mode Toggle */}
           <div style={{ display: 'flex', background: 'var(--primary-100)', padding: '4px', borderRadius: '14px', marginBottom: '18px' }}>
             <button
               onClick={() => setInputMode('voice')}
+              disabled={conversationLoading}
               style={{
                 flex: 1,
                 padding: '8px 12px',
@@ -565,6 +840,7 @@ export default function AddProductWizard() {
             </button>
             <button
               onClick={() => setInputMode('text')}
+              disabled={conversationLoading}
               style={{
                 flex: 1,
                 padding: '8px 12px',
@@ -584,13 +860,6 @@ export default function AddProductWizard() {
             </button>
           </div>
 
-          {voiceError && (
-            <div style={{ background: '#FEF3C7', border: '1px solid #F59E0B', color: '#92400E', padding: '10px 14px', borderRadius: '12px', fontSize: '0.82rem', marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <AlertCircle size={16} />
-              <span>{voiceError}</span>
-            </div>
-          )}
-
           {/* Voice Input Container */}
           {inputMode === 'voice' ? (
             <div className="voice-recorder-container">
@@ -598,6 +867,7 @@ export default function AddProductWizard() {
                 <button
                   className={`mic-circle-btn ${isRecording ? 'recording' : ''}`}
                   onClick={handleToggleRecord}
+                  disabled={conversationLoading}
                 >
                   {isRecording ? <MicOff size={42} /> : <Mic size={42} />}
                 </button>
@@ -673,6 +943,7 @@ export default function AddProductWizard() {
               className="btn-secondary-large"
               style={{ width: '40%' }}
               onClick={() => setCurrentStep(1)}
+              disabled={conversationLoading}
             >
               <ArrowLeft size={18} />
               <span>वापस</span>
@@ -681,10 +952,20 @@ export default function AddProductWizard() {
             <button
               className="btn-primary-large"
               style={{ width: '60%' }}
-              onClick={handleProceedToAI}
+              onClick={submitConversationResponse}
+              disabled={conversationLoading || !effectiveNarrative?.trim()}
             >
-              <Sparkles size={18} />
-              <span>AI कैटलॉग बनाएं</span>
+              {conversationLoading ? (
+                <>
+                  <div style={{ width: 16, height: 16, borderRadius: '50%', border: '2px solid #fff', borderTopColor: 'transparent', animation: 'spin 1s linear infinite' }} />
+                  <span>भेज रहे हैं...</span>
+                </>
+              ) : (
+                <>
+                  <ArrowRight size={18} />
+                  <span>{missingFields.length === 0 ? 'AI प्रसंस्करण शुरू करें' : 'जवाब दें'}</span>
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -807,6 +1088,14 @@ export default function AddProductWizard() {
               <span className="badge-category">{generatedProduct.category}</span>
             </div>
 
+            {generatedProduct.quality_analysis && (
+              <div className="image-quality-summary" role="status">
+                <strong>Photo check</strong>
+                <span>{generatedProduct.quality_analysis.product_visibility === 'good' ? 'Product visibility looks good.' : 'Review the original photo before publishing.'}</span>
+                {(generatedProduct.enhancements_applied || []).slice(0, 3).map((item) => <span key={item}>✓ {item}</span>)}
+              </div>
+            )}
+
             <div className="catalog-body">
               <h3 className="catalog-title">{generatedProduct.title}</h3>
               {generatedProduct.description_hindi && (
@@ -855,6 +1144,49 @@ export default function AddProductWizard() {
                 <p className="story-text">"{generatedProduct.story}"</p>
               </div>
 
+              {/* Field Provenance Display */}
+              {generatedProduct.field_provenance && (
+                <div style={{ marginBottom: '16px', padding: '12px', background: 'var(--vk-surface)', borderRadius: '12px', border: '1px solid var(--vk-hairline)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--vk-ink)' }}>क्षेत्र स्रोत और आत्मविश्वास</span>
+                    <button
+                      onClick={() => setShowProvenance(!showProvenance)}
+                      style={{ fontSize: '0.7rem', color: 'var(--vk-green)', background: 'none', border: 'none', display: 'flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      {showProvenance ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      <span>{showProvenance ? 'छिपाएं' : 'विवरण देखें'}</span>
+                    </button>
+                  </div>
+                  {showProvenance && (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '8px' }}>
+                      {Object.entries(generatedProduct.field_provenance).map(([field, prov]) => (
+                        <div key={field} style={{ background: '#FFFFFF', border: '1px solid var(--vk-hairline)', borderRadius: '8px', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                          <span style={{ fontSize: '0.65rem', fontWeight: 700, color: 'var(--vk-ink-soft)', textTransform: 'uppercase' }}>{FIELD_LABELS[field] || field}</span>
+                          <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--vk-ink)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {generatedProduct[field] || '—'}
+                          </span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.6rem' }}>
+                            <span style={{
+                              padding: '2px 6px',
+                              borderRadius: '4px',
+                              fontWeight: 700,
+                              background: prov.confidence > 0.7 ? 'var(--vk-green-wash)' : prov.confidence > 0.4 ? 'var(--vk-gold-wash)' : '#FEF2F2',
+                              color: prov.confidence > 0.7 ? 'var(--vk-green)' : prov.confidence > 0.4 ? 'var(--vk-gold)' : '#DC2626'
+                            }}>
+                              {prov.source}
+                            </span>
+                            <span style={{ color: 'var(--vk-ink-soft)' }}>
+                              {Math.round((prov.confidence || 0) * 100)}%
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Pricing Input */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
                 <label style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                   सामग्री लागत (₹)
@@ -871,6 +1203,20 @@ export default function AddProductWizard() {
                   यह डेमो मोड का अनुमान है, प्रशिक्षित ML prediction नहीं।
                 </div>
               )}
+              <label style={{ display: 'block', marginBottom: '10px', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                आपका अंतिम विक्रय मूल्य (₹ प्रति इकाई)
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="सुझाई गई सीमा में या अपनी पसंद का मूल्य"
+                  value={finalPrice}
+                  onChange={(e) => {
+                    setFinalPrice(e.target.value);
+                    setGeneratedProduct((prev) => ({ ...prev, final_price: e.target.value ? Number(e.target.value) : null }));
+                  }}
+                  style={{ width: '100%', padding: '9px 10px', marginTop: '4px', border: '1px solid var(--border-light)', borderRadius: '8px' }}
+                />
+              </label>
               <div className="pricing-highlight-box">
                 <div>
                   <div className="pricing-title">अनुमानित उचित दर</div>
@@ -882,10 +1228,160 @@ export default function AddProductWizard() {
                   ₹{generatedProduct.suggested_price_min} - ₹{generatedProduct.suggested_price_max}
                 </div>
               </div>
+
+              {/* Pricing Breakdown with Source Labels */}
               {generatedProduct.breakdown && (
-                <div style={{ background: '#F8FAFC', borderRadius: '12px', padding: '12px', marginBottom: '16px', fontSize: '0.78rem', color: '#475569' }}>
-                  <strong>मूल्य का आधार:</strong> सामग्री ₹{generatedProduct.breakdown.raw_material_cost}, श्रम ₹{generatedProduct.breakdown.labor_cost}, ओवरहेड ₹{generatedProduct.breakdown.overhead}.<br />
-                  <span>{generatedProduct.reason || generatedProduct.recommendation}</span>
+                <div style={{ marginBottom: '16px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--vk-ink)' }}>मूल्य विवरण (पारदर्शी लागत-प्लस)</span>
+                    <button
+                      onClick={() => setShowPricingBreakdown(!showPricingBreakdown)}
+                      style={{ fontSize: '0.7rem', color: 'var(--vk-green)', background: 'none', border: 'none', display: 'flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      {showPricingBreakdown ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      <span>{showPricingBreakdown ? 'छिपाएं' : 'विवरण देखें'}</span>
+                    </button>
+                  </div>
+                  {showPricingBreakdown && (
+                    <div style={{ background: '#F8FAFC', borderRadius: '12px', padding: '16px', border: '1px solid var(--vk-hairline)' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', fontSize: '0.75rem' }}>
+                        <div style={{ fontWeight: 700, color: 'var(--vk-ink)' }}>घटक</div>
+                        <div style={{ fontWeight: 700, color: 'var(--vk-ink)', textAlign: 'right' }}>राशि (₹)</div>
+                        <div style={{ fontWeight: 700, color: 'var(--vk-ink)' }}>स्रोत</div>
+
+                        <div style={{ color: 'var(--vk-ink-soft)' }}>कच्ची सामग्री</div>
+                        <div style={{ textAlign: 'right', fontWeight: 600, color: 'var(--vk-ink)' }}>
+                          {generatedProduct.breakdown.raw_material_cost || rawMaterialCost}
+                        </div>
+                        <div style={{
+                          fontSize: '0.65rem',
+                          padding: '2px 6px',
+                          borderRadius: '4px',
+                          background: 'var(--vk-green-wash)',
+                          color: 'var(--vk-green)',
+                          fontWeight: 700,
+                          display: 'inline-block',
+                          width: 'fit-content'
+                        }}>
+                          artisan_provided
+                        </div>
+
+                        <div style={{ color: 'var(--vk-ink-soft)' }}>श्रम लागत</div>
+                        <div style={{ textAlign: 'right', fontWeight: 600, color: 'var(--vk-ink)' }}>
+                          {generatedProduct.breakdown.labor_cost || '—'}
+                        </div>
+                        <div style={{
+                          fontSize: '0.65rem',
+                          padding: '2px 6px',
+                          borderRadius: '4px',
+                          background: 'var(--vk-gold-wash)',
+                          color: 'var(--vk-gold)',
+                          fontWeight: 700,
+                          display: 'inline-block',
+                          width: 'fit-content'
+                        }}>
+                          artisan_provided
+                        </div>
+
+                        <div style={{ color: 'var(--vk-ink-soft)' }}>ओवरहेड (15%)</div>
+                        <div style={{ textAlign: 'right', fontWeight: 600, color: 'var(--vk-ink)' }}>
+                          {generatedProduct.breakdown.overhead || '—'}
+                        </div>
+                        <div style={{
+                          fontSize: '0.65rem',
+                          padding: '2px 6px',
+                          borderRadius: '4px',
+                          background: '#E0E7FF',
+                          color: '#3730A3',
+                          fontWeight: 700,
+                          display: 'inline-block',
+                          width: 'fit-content'
+                        }}>
+                          estimated_15%_of_prime_cost
+                        </div>
+
+                        <div style={{ color: 'var(--vk-ink-soft)' }}>पैकेजिंग</div>
+                        <div style={{ textAlign: 'right', fontWeight: 600, color: 'var(--vk-ink)' }}>
+                          {generatedProduct.breakdown.packaging || '—'}
+                        </div>
+                        <div style={{
+                          fontSize: '0.65rem',
+                          padding: '2px 6px',
+                          borderRadius: '4px',
+                          background: '#E0E7FF',
+                          color: '#3730A3',
+                          fontWeight: 700,
+                          display: 'inline-block',
+                          width: 'fit-content'
+                        }}>
+                          estimated_5%_of_prime_cost
+                        </div>
+
+                        <div style={{ color: 'var(--vk-ink-soft)' }}>परिवहन</div>
+                        <div style={{ textAlign: 'right', fontWeight: 600, color: 'var(--vk-ink)' }}>
+                          {generatedProduct.breakdown.transport || '—'}
+                        </div>
+                        <div style={{
+                          fontSize: '0.65rem',
+                          padding: '2px 6px',
+                          borderRadius: '4px',
+                          background: '#E0E7FF',
+                          color: '#3730A3',
+                          fontWeight: 700,
+                          display: 'inline-block',
+                          width: 'fit-content'
+                        }}>
+                          estimated_3%_of_prime_cost
+                        </div>
+
+                        <div style={{ color: 'var(--vk-ink-soft)', borderTop: '1px solid var(--vk-hairline)', paddingTop: '8px' }}>मार्केट बेंचमार्क</div>
+                        <div style={{ textAlign: 'right', fontWeight: 600, color: 'var(--vk-ink)', borderTop: '1px solid var(--vk-hairline)', paddingTop: '8px' }}>
+                          {generatedProduct.breakdown.market_benchmark_min || '—'} - {generatedProduct.breakdown.market_benchmark_max || '—'}
+                        </div>
+                        <div style={{
+                          fontSize: '0.65rem',
+                          padding: '2px 6px',
+                          borderRadius: '4px',
+                          background: '#F3E8FF',
+                          color: '#7C3AED',
+                          fontWeight: 700,
+                          display: 'inline-block',
+                          width: 'fit-content',
+                          borderTop: '1px solid var(--vk-hairline)',
+                          paddingTop: '8px'
+                        }}>
+                          category_benchmark
+                        </div>
+
+                        <div style={{ fontWeight: 700, color: 'var(--vk-ink)', borderTop: '2px solid var(--vk-green)', paddingTop: '8px' }}>प्राइम कॉस्ट</div>
+                        <div style={{ textAlign: 'right', fontWeight: 700, color: 'var(--vk-ink)', borderTop: '2px solid var(--vk-green)', paddingTop: '8px' }}>
+                          {generatedProduct.breakdown.prime_cost || '—'}
+                        </div>
+                        <div style={{ borderTop: '2px solid var(--vk-green)', paddingTop: '8px' }} />
+
+                        <div style={{ fontWeight: 700, color: 'var(--vk-ink)' }}>कुल लागत</div>
+                        <div style={{ textAlign: 'right', fontWeight: 700, color: 'var(--vk-ink)' }}>
+                          {generatedProduct.breakdown.total_cost || '—'}
+                        </div>
+                        <div />
+
+                        <div style={{ fontWeight: 700, color: 'var(--vk-green)' }}>सुझाई गई न्यूनतम दर</div>
+                        <div style={{ textAlign: 'right', fontWeight: 700, color: 'var(--vk-green)' }}>
+                          {generatedProduct.suggested_price_min}
+                        </div>
+                        <div />
+
+                        <div style={{ fontWeight: 700, color: 'var(--vk-green)' }}>सुझाई गई अधिकतम दर</div>
+                        <div style={{ textAlign: 'right', fontWeight: 700, color: 'var(--vk-green)' }}>
+                          {generatedProduct.suggested_price_max}
+                        </div>
+                        <div />
+                      </div>
+                      <div style={{ marginTop: '12px', fontSize: '0.72rem', color: '#475569', lineHeight: '1.5' }}>
+                        <strong>व्याख्या:</strong> {generatedProduct.reason || generatedProduct.recommendation || 'लागत-प्लस मूल्य निर्धारण पारदर्शी कारीगर दर सुनिश्चित करता है।'}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -955,7 +1451,7 @@ export default function AddProductWizard() {
 
           <button
             className="btn-primary-large"
-            onClick={() => navigateTo('my-products')}
+            onClick={() => { refreshData(); navigateTo('my-products'); }}
           >
             <span>मेरे शिल्पों में देखें (My Crafts)</span>
             <ArrowRight size={20} />
@@ -964,6 +1460,12 @@ export default function AddProductWizard() {
           <button
             className="btn-secondary-large"
             onClick={() => {
+              // Reset speech recognition for the new session so it's not stale
+              if (speechRecognitionRef.current) {
+                try { speechRecognitionRef.current.stop(); } catch (_) {}
+                speechRecognitionRef.current = null;
+              }
+              setIsRecording(false);
               setCurrentStep(1);
               setPhotoUrl('');
               setSelectedFile(null);
