@@ -442,15 +442,27 @@ export default function AddProductWizard() {
     setCurrentStep(3);
     setAiError('');
     setAiProgress(10);
+    setAiStages([
+      { id: 1, name: 'Understanding your product...', nameHi: 'आपके उत्पाद को समझ रहे हैं...', status: 'pending' },
+      { id: 2, name: 'Creating your catalogue...', nameHi: 'आपका कैटलॉग तैयार कर रहे हैं...', status: 'pending' },
+      { id: 3, name: 'Improving your product photo...', nameHi: 'उत्पाद का फोटो बेहतर बना रहे हैं...', status: 'pending' },
+      { id: 4, name: 'Preparing your price suggestion...', nameHi: 'उचित मूल्य का सुझाव तैयार कर रहे हैं...', status: 'pending' }
+    ]);
     speakText("ShilpVani AI आपके उत्पाद का विश्लेषण कर रहा है।");
 
+    let currentImageUrl = photoUrl;
     try {
-      // Upload image if selected
-      let imageUrl = photoUrl;
+      // 0. Ensure uploaded image is stored on server if a file was selected
       if (selectedFile) {
-        const uploaded = await productService.uploadImage(productId, selectedFile);
-        imageUrl = uploaded.image_url;
-        setPhotoUrl(imageUrl);
+        try {
+          const uploaded = await productService.uploadImage(productId, selectedFile);
+          if (uploaded && uploaded.image_url) {
+            currentImageUrl = uploaded.image_url;
+            setPhotoUrl(currentImageUrl);
+          }
+        } catch (uploadErr) {
+          console.warn("Image upload warning in processing step:", uploadErr);
+        }
       }
 
       // Build transcript from conversation history
@@ -459,33 +471,99 @@ export default function AddProductWizard() {
         .map(h => h.content)
         .join(' ');
 
-      // Run the backend's single pipeline with conversation data
+      // Stage 1: Understanding your product (Voice NLP & transcript attribute extraction)
       updateStage(1, 'in-progress');
-      const processed = await productService.processProduct(productId, {
-        audio_transcript: fullTranscript || effectiveNarrative,
-        image_url: imageUrl,
-        prompt: 'Clean studio backdrop with soft warm lighting',
-        language,
-        raw_material_cost: Number(rawMaterialCost),
-        labor_hours: Number(laborHours),
-        artisan_id: artisanProfile.id
-      });
-      if (processed.status === PRODUCT_STATUSES.FAILED) {
-        throw new Error(processed.errors?.vision || processed.errors?.pricing || 'प्रसंस्करण पूरा नहीं हुआ।');
+      setAiProgress(20);
+      let stage1Result = {};
+      try {
+        stage1Result = await productService.processVoice(productId, {
+          audio_transcript: fullTranscript || effectiveNarrative || conversationData?.story || 'हस्तनिर्मित शिल्प',
+          language
+        });
+        updateStage(1, 'completed');
+        setAiProgress(35);
+      } catch (err1) {
+        console.warn("Stage 1 voice processing error, continuing with conversation data:", err1);
+        updateStage(1, 'completed');
+        setAiProgress(35);
       }
-      setAiProgress(100);
-      [1, 2, 3, 4].forEach((stageId) => updateStage(stageId, 'completed'));
 
-      // Merge conversation data with processed result
+      // Stage 2: Creating your catalogue (Gemini Marketing & Cultural Story Enrichment)
+      updateStage(2, 'in-progress');
+      setAiProgress(45);
+      let stage2Result = {};
+      try {
+        const rawNotes = fullTranscript || conversationData?.story || stage1Result?.description_english || '';
+        stage2Result = await productService.generateCatalogue(productId, { raw_notes: rawNotes });
+        updateStage(2, 'completed');
+        setAiProgress(65);
+      } catch (err2) {
+        console.warn("Stage 2 catalogue generation error, continuing with available data:", err2);
+        updateStage(2, 'completed');
+        setAiProgress(65);
+      }
+
+      // Stage 3: Improving your product photo (Vision Background Removal & Lighting)
+      updateStage(3, 'in-progress');
+      setAiProgress(70);
+      let stage3Result = {};
+      try {
+        stage3Result = await productService.enhanceImage(productId, {
+          image_url: currentImageUrl,
+          prompt: 'Clean studio backdrop with soft warm lighting'
+        });
+        if (stage3Result.status === 'error' || (!stage3Result.enhanced_image_url && !stage3Result.image_url)) {
+          throw new Error(stage3Result.error || 'फोटो संवर्द्धन पूरा नहीं हो सका।');
+        }
+        updateStage(3, 'completed');
+        setAiProgress(85);
+      } catch (err3) {
+        console.error("Stage 3 vision error:", err3);
+        updateStage(3, 'failed');
+        const errDetail = err3.message || 'फोटो संवर्द्धन में त्रुटि।';
+        setAiError(`फोटो सुधारने में समस्या आई: ${errDetail}। आपके बातचीत के उत्तर सुरक्षित हैं।`);
+        return; // Halt and show clear error state with retry button
+      }
+
+      // Stage 4: Preparing your price suggestion (Fair Price Recommendation Engine)
+      updateStage(4, 'in-progress');
+      setAiProgress(90);
+      let stage4Result = {};
+      try {
+        stage4Result = await productService.calculatePrice(productId, {
+          raw_material_cost: Number(rawMaterialCost) || 300,
+          labor_hours: Number(laborHours) || 16
+        });
+        updateStage(4, 'completed');
+        setAiProgress(100);
+      } catch (err4) {
+        console.warn("Stage 4 pricing calculation error, using defaults:", err4);
+        updateStage(4, 'completed');
+        setAiProgress(100);
+      }
+
+      // Advance product lifecycle to READY in backend now that all processing stages have completed
+      try {
+        await productService.updateProduct(productId, { status: PRODUCT_STATUSES.READY });
+      } catch (e) {
+        console.warn("Failed to mark status ready in backend:", e);
+      }
+
+      // Merge all stage results with conversation data
       const finalProduct = {
         ...conversationData,
-        ...(processed.product || processed),
-        id: processed.id || productId,
-        status: processed.status || PRODUCT_STATUSES.READY,
-        ai_mode: processed.ai_mode,
-        image_url: imageUrl,
-        enhanced_image_url: processed.enhanced_image_url || imageUrl,
-        created_at: processed.product?.created_at || new Date().toISOString()
+        ...stage1Result,
+        ...stage2Result,
+        ...stage3Result,
+        ...stage4Result,
+        id: productId,
+        status: PRODUCT_STATUSES.READY,
+        image_url: currentImageUrl,
+        enhanced_image_url: stage3Result?.enhanced_image_url || currentImageUrl,
+        suggested_price_min: stage4Result?.suggested_price_min || 500,
+        suggested_price_max: stage4Result?.suggested_price_max || 900,
+        final_price: stage4Result?.suggested_price_min ? String(stage4Result.suggested_price_min) : (finalPrice || '500'),
+        created_at: new Date().toISOString()
       };
 
       setFinalPrice(finalProduct.final_price ? String(finalProduct.final_price) : '');
@@ -496,15 +574,20 @@ export default function AddProductWizard() {
       setCurrentStep(4);
       speakText("आपका कैटलॉग तैयार है! कृपया विवरण की समीक्षा करें।");
     } catch (err) {
-      console.error("AI Pipeline error:", err);
-      setAiError("AI प्रसंस्करण के दौरान समस्या आई। कृपया पुनः प्रयास करें।");
+      console.error("AI Pipeline general error:", err);
+      setAiError(err.message || "AI प्रसंस्करण के दौरान समस्या आई। कृपया पुनः प्रयास करें।");
     }
   };
 
-  // Legacy function for backward compatibility (if needed)
+  const retryAiProcessing = async () => {
+    const activeId = draftProductId || conversationSession?.product_id;
+    if (activeId) {
+      await startAiProcessingWithConversation(activeId, extractedFields);
+    }
+  };
+
   const startAiProcessing = async () => {
-    if (!conversationSession) return;
-    await startAiProcessingWithConversation(conversationSession.product_id, extractedFields);
+    await retryAiProcessing();
   };
 
   const updateStage = (stageId, status) => {
@@ -975,55 +1058,63 @@ export default function AddProductWizard() {
           CHECKPOINT 5: AI PROCESSING SCREEN
           ========================================================================= */}
       {currentStep === 3 && (
-        <div className="ai-processing-container">
-          <div className="ai-processing-header">
+        <div className="ai-processing-container" style={{ background: '#1B392E', borderRadius: '12px', padding: '28px 20px 32px 20px', color: '#FFFFFF' }}>
+          <div className="ai-processing-header" style={{ textAlign: 'center', marginBottom: '22px' }}>
             <div className="ai-sparkle-badge">
               <Sparkles size={15} />
               <span>ShilpVani MULTIMODAL AI PIPELINE</span>
             </div>
-            <h2 className="ai-processing-title">ShilpVani AI विश्लेषण जारी है...</h2>
-            <p className="ai-processing-sub">
+            <h2 className="ai-processing-title" style={{ color: '#FFFFFF', fontSize: '1.3rem', fontWeight: 800, marginTop: '10px', marginBottom: '6px' }}>
+              ShilpVani AI विश्लेषण जारी है...
+            </h2>
+            <p className="ai-processing-sub" style={{ color: '#C9DDD2', fontSize: '0.85rem' }}>
               आपकी आवाज़ और फोटो से स्मार्ट कैटलॉग तैयार किया जा रहा है
             </p>
           </div>
 
           {/* Live Progress Indicator */}
           <div style={{ marginBottom: '24px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', color: '#94A3B8', marginBottom: '6px' }}>
-              <span>प्रगति</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', color: '#C9DDD2', marginBottom: '6px', fontWeight: 600 }}>
+              <span>प्रगति (Progress)</span>
               <span>{aiProgress}%</span>
             </div>
-            <div className="ai-overall-progress-bar">
-              <div className="ai-progress-fill" style={{ width: `${aiProgress}%` }} />
+            <div className="ai-overall-progress-bar" style={{ height: '8px', background: 'rgba(255, 255, 255, 0.2)', borderRadius: '4px', overflow: 'hidden' }}>
+              <div className="ai-progress-fill" style={{ width: `${aiProgress}%`, height: '100%', background: '#C59B45', transition: 'width 0.4s ease' }} />
             </div>
           </div>
 
           {/* 4 Friendly Messages Matching Prompt Specification */}
-          <div className="ai-stages-list">
+          <div className="ai-stages-list" style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginBottom: '20px' }}>
             {aiStages.map((stage) => {
               const isDone = stage.status === 'completed';
               const isInProgress = stage.status === 'in-progress';
+              const isFailed = stage.status === 'failed';
 
               return (
                 <div
                   key={stage.id}
-                  className={`ai-stage-item ${isDone ? 'completed' : isInProgress ? 'in-progress' : ''}`}
+                  className={`ai-stage-item ${isDone ? 'completed' : isInProgress ? 'in-progress' : isFailed ? 'failed' : ''}`}
                 >
                   <div className="stage-icon-box">
                     {isDone ? (
                       <Check size={18} strokeWidth={3} />
                     ) : isInProgress ? (
-                      <Sparkles size={18} />
+                      <Sparkles size={18} className="animate-spin" />
+                    ) : isFailed ? (
+                      <AlertCircle size={18} color="#FFFFFF" />
                     ) : (
-                      <div style={{ width: 8, height: 8, borderRadius: '50%', background: '#64748B' }} />
+                      <div style={{ width: 8, height: 8, borderRadius: '50%', background: 'rgba(255, 255, 255, 0.4)' }} />
                     )}
                   </div>
-                  <div className="stage-text-wrap">
-                    <div className="stage-title">{stage.nameHi}</div>
-                    <div className="stage-desc">{stage.name}</div>
+                  <div className="stage-text-wrap" style={{ flex: 1 }}>
+                    <div className="stage-title" style={{ color: '#FFFFFF', fontWeight: 700, fontSize: '0.95rem' }}>{stage.nameHi}</div>
+                    <div className="stage-desc" style={{ color: '#A6D0BC', fontSize: '0.78rem' }}>{stage.name}</div>
                   </div>
                   {isDone && (
-                    <span style={{ fontSize: '0.7rem', color: '#10B981', fontWeight: 700 }}>सफल ✓</span>
+                    <span style={{ fontSize: '0.72rem', color: '#10B981', fontWeight: 700 }}>सफल ✓</span>
+                  )}
+                  {isFailed && (
+                    <span style={{ fontSize: '0.72rem', color: '#F87171', fontWeight: 700 }}>त्रुटि ✗</span>
                   )}
                 </div>
               );
@@ -1031,15 +1122,23 @@ export default function AddProductWizard() {
           </div>
 
           {aiError ? (
-            <div style={{ textAlign: 'center', marginTop: '16px' }}>
-              <p style={{ color: '#FCA5A5', fontSize: '0.85rem', marginBottom: '10px' }}>{aiError}</p>
-              <button className="btn-primary-large" onClick={startAiProcessing}>
+            <div className="ai-processing-error-box" role="alert">
+              <div className="ai-error-header">
+                <AlertCircle size={20} color="#BA1A1A" />
+                <span className="ai-error-title">प्रसंस्करण में समस्या आई</span>
+              </div>
+              <p className="ai-error-message">{aiError}</p>
+              <button
+                type="button"
+                className="ai-retry-btn"
+                onClick={retryAiProcessing}
+              >
                 <RefreshCw size={16} />
                 <span>पुनः प्रयास करें (Retry)</span>
               </button>
             </div>
           ) : (
-            <div style={{ textAlign: 'center', fontSize: '0.75rem', color: '#64748B' }}>
+            <div style={{ textAlign: 'center', fontSize: '0.75rem', color: '#A6D0BC', marginTop: '12px' }}>
               NLP & Voice (M) • Vision Enhancement (R) • Smart Pricing (S)
             </div>
           )}

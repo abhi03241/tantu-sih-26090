@@ -21,15 +21,31 @@ class VisionService:
     def enhance_image(cls, image_url: Optional[str], prompt: Optional[str] = None) -> Dict[str, Any]:
         """
         Enhances raw product photo into professional studio-grade catalog display image.
+        Resolves uploaded file paths using configured UPLOADS_DIR.
         """
         source_image = image_url
-        # The API stores uploaded files as browser-renderable `/uploads/...` URLs,
-        # whereas R's real pipeline needs an actual local file path.
-        if image_url and image_url.startswith("/uploads/"):
-            filename = os.path.basename(image_url)
-            candidate = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads", filename))
-            if os.path.isfile(candidate):
-                source_image = candidate
+        # The API stores uploaded files as browser-renderable `/uploads/...` URLs
+        # (or fully-qualified http(s)://.../uploads/... URLs when hydrated by clients).
+        # Resolve to actual local file path using configured UPLOADS_DIR.
+        if image_url and isinstance(image_url, str):
+            if "/uploads/" in image_url:
+                # Strip query params and extract filename
+                filename = os.path.basename(image_url.split("?")[0])
+                search_dirs = [
+                    settings.UPLOADS_DIR,
+                    os.path.join(getattr(settings, "PROJECT_ROOT", ""), "backend", "uploads"),
+                    os.path.join(getattr(settings, "PROJECT_ROOT", ""), "backend", "app", "uploads"),
+                    os.path.abspath("backend/uploads"),
+                ]
+                for d in search_dirs:
+                    if d:
+                        candidate = os.path.abspath(os.path.join(d, filename))
+                        if os.path.isfile(candidate):
+                            source_image = candidate
+                            logger.info(f"[VisionService] Resolved local upload at {candidate}")
+                            break
+                else:
+                    logger.warning(f"[VisionService] Uploaded file '{filename}' not found in candidate upload directories")
 
         try:
             # Uploaded local files use the deterministic local CV pipeline even

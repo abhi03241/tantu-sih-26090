@@ -20,6 +20,7 @@ Covers:
 17. Artisan Dashboard Status Filtering
 """
 
+import os
 import unittest
 import uuid
 from fastapi.testclient import TestClient
@@ -288,6 +289,115 @@ class TestConversationWorkflowRegression(unittest.TestCase):
         pub_ids = [item["id"] for item in pub_only]
         self.assertIn(p["id"], pub_ids)
         self.assertNotIn(d["id"], pub_ids)
+
+    def test_13_pipeline_resolves_full_localhost_and_render_upload_urls(self):
+        """13. Verify VisionService resolves fully-qualified localhost and cloud URLs to local uploads directory."""
+        from backend.app.config import settings
+        from PIL import Image
+        import io
+        import shutil
+
+        # Ensure a test image exists in settings.UPLOADS_DIR
+        os.makedirs(settings.UPLOADS_DIR, exist_ok=True)
+        test_filename = f"test_full_url_{uuid.uuid4().hex[:6]}.png"
+        target_path = os.path.join(settings.UPLOADS_DIR, test_filename)
+        
+        # Valid PIL PNG
+        img = Image.new("RGB", (30, 30), color="blue")
+        img.save(target_path, format="PNG")
+
+        prod_id = f"prod-{uuid.uuid4().hex[:8]}"
+        prod = ProductRepository.save({
+            "id": prod_id,
+            "title": "Local Upload Resolution Craft",
+            "status": "draft",
+            "image_url": f"http://localhost:8000/uploads/{test_filename}",
+            "category": "Bamboo Craft",
+            "material": "Bamboo",
+            "artisan_id": self.test_artisan_id
+        })
+
+        # Call /enhance-image with fully-qualified URL
+        enh_res = self.client.post(f"/api/products/{prod_id}/enhance-image", json={
+            "image_url": f"http://localhost:8000/uploads/{test_filename}"
+        })
+        self.assertEqual(enh_res.status_code, 200, f"Enhance image must succeed for localhost URL: {enh_res.text}")
+        self.assertTrue(bool(enh_res.json().get("enhanced_image_url")), "Enhanced image URL must be produced")
+
+        # Also test with cloud Render URL pattern
+        cloud_url = f"https://shilpvani-api.onrender.com/uploads/{test_filename}"
+        enh_res_cloud = self.client.post(f"/api/products/{prod_id}/enhance-image", json={
+            "image_url": cloud_url
+        })
+        self.assertEqual(enh_res_cloud.status_code, 200, f"Enhance image must succeed for cloud URL: {enh_res_cloud.text}")
+
+    def test_14_individual_processing_stage_endpoints(self):
+        """14. Verify all 4 individual pipeline stage endpoints succeed."""
+        prod_id = f"prod-stages-{uuid.uuid4().hex[:6]}"
+        ProductRepository.save({
+            "id": prod_id,
+            "title": "Stage Test Craft",
+            "status": "draft",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            "category": "Handicrafts",
+            "material": "Clay",
+            "artisan_id": self.test_artisan_id
+        })
+
+        # Stage 1: Voice
+        r1 = self.client.post(f"/api/products/{prod_id}/voice", json={
+            "audio_transcript": "यह सुंदर मिट्टी का हस्तनिर्मित दीया है",
+            "language": "hi"
+        })
+        self.assertEqual(r1.status_code, 200)
+
+        # Stage 2: Catalogue
+        r2 = self.client.post(f"/api/products/{prod_id}/generate-catalogue", json={
+            "raw_notes": "पारंपरिक कुम्हार द्वारा निर्मित"
+        })
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(bool(r2.json().get("description_hindi")))
+
+        # Stage 3: Enhance image
+        r3 = self.client.post(f"/api/products/{prod_id}/enhance-image")
+        self.assertEqual(r3.status_code, 200)
+        self.assertTrue(bool(r3.json().get("enhanced_image_url")))
+
+        # Stage 4: Price
+        r4 = self.client.post(f"/api/products/{prod_id}/price", json={
+            "raw_material_cost": 150.0,
+            "labor_hours": 6
+        })
+        self.assertEqual(r4.status_code, 200)
+        self.assertIsNotNone(r4.json().get("suggested_price_min"))
+
+    def test_15_vision_failure_does_not_mark_product_ready(self):
+        """15. CRITICAL: When vision fails, product status must NOT become 'ready'."""
+        prod_id = f"prod-fail-{uuid.uuid4().hex[:6]}"
+        ProductRepository.save({
+            "id": prod_id,
+            "title": "Fail Vision Craft",
+            "status": "draft",
+            "image_url": "/uploads/definitely_nonexistent_file_xyz.jpg",
+            "artisan_id": self.test_artisan_id
+        })
+
+        process_res = self.client.post(f"/api/products/{prod_id}/process", json={
+            "audio_transcript": "असमिया टोकरी",
+            "image_url": "/uploads/definitely_nonexistent_file_xyz.jpg"
+        })
+        self.assertEqual(process_res.status_code, 200)
+        self.assertEqual(process_res.json()["status"], "failed", "Product status must be failed, NOT ready")
+        db_prod = ProductRepository.get_by_id(prod_id)
+        self.assertNotEqual(db_prod["status"], "ready", "Database product must not be marked ready on failure")
+
+    def test_16_settings_directories_are_absolute(self):
+        """16. Verify that storage directories are absolute and anchored to PROJECT_ROOT."""
+        from backend.app.config import settings
+        self.assertTrue(os.path.isabs(settings.PROJECT_ROOT), "PROJECT_ROOT must be absolute")
+        self.assertTrue(os.path.isabs(settings.UPLOADS_DIR), "UPLOADS_DIR must be absolute")
+        self.assertTrue(os.path.isabs(settings.DATABASE_PATH), "DATABASE_PATH must be absolute")
+        self.assertTrue(os.path.isabs(settings.ENHANCED_IMAGES_DIR), "ENHANCED_IMAGES_DIR must be absolute")
 
 
 if __name__ == "__main__":

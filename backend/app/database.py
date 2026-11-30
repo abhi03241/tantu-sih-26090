@@ -8,10 +8,10 @@ from backend.app.config import settings
 
 PRODUCT_STATUS_TRANSITIONS = {
     "draft": {"draft", "processing", "failed"},
-    "processing": {"processing", "ready", "failed"},
-    "ready": {"ready", "processing", "published", "failed"},
+    "processing": {"processing", "ready", "failed", "draft"},
+    "ready": {"ready", "processing", "published", "failed", "draft"},
     "published": {"published"},
-    "failed": {"failed", "processing"},
+    "failed": {"failed", "processing", "draft"},
 }
 
 ORDER_STATUS_TRANSITIONS = {
@@ -64,9 +64,13 @@ def init_db():
     )
     """)
 
-    # Ensure status column exists for backwards compatibility
+    # Ensure status and final_price columns exist for backwards compatibility
     try:
         cursor.execute("ALTER TABLE products ADD COLUMN status TEXT DEFAULT 'draft'")
+    except Exception:
+        pass  # Column already exists
+    try:
+        cursor.execute("ALTER TABLE products ADD COLUMN final_price REAL")
     except Exception:
         pass  # Column already exists
 
@@ -186,26 +190,30 @@ class ProductRepository:
         return cls._row_to_dict(row) if row else None
 
     @classmethod
-    def save(cls, data: Dict[str, Any]) -> Dict[str, Any]:
+    def save(cls, data: Dict[str, Any], force_status: bool = False) -> Dict[str, Any]:
         conn = get_db_connection()
         cursor = conn.cursor()
-        
+
         tags_str = json.dumps(data.get("tags", []))
         created_at = data.get("created_at") or datetime.now().isoformat()
         prod_status = data.get("status", "draft")
         existing = cls.get_by_id(data["id"])
         previous_status = existing.get("status", "draft") if existing else prod_status
-        if prod_status not in PRODUCT_STATUS_TRANSITIONS.get(previous_status, set()):
+        if not force_status and prod_status not in PRODUCT_STATUS_TRANSITIONS.get(previous_status, set()):
             conn.close()
             raise ValueError(f"Invalid product status transition: {previous_status} -> {prod_status}")
+
+        final_price_val = data.get("final_price")
+        if final_price_val is None and existing:
+            final_price_val = existing.get("final_price")
 
         cursor.execute("""
         INSERT INTO products (
             id, title, description_english, description_hindi, category, material,
             dimensions, production_time, tags, story, sentiment, narrative_type,
             image_url, enhanced_image_url, suggested_price_min, suggested_price_max,
-            artisan_id, artisan_name, location, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            final_price, artisan_id, artisan_name, location, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             title=excluded.title,
             description_english=excluded.description_english,
@@ -222,6 +230,7 @@ class ProductRepository:
             enhanced_image_url=excluded.enhanced_image_url,
             suggested_price_min=excluded.suggested_price_min,
             suggested_price_max=excluded.suggested_price_max,
+            final_price=COALESCE(excluded.final_price, products.final_price),
             artisan_id=excluded.artisan_id,
             artisan_name=excluded.artisan_name,
             location=excluded.location,
@@ -243,6 +252,7 @@ class ProductRepository:
             data.get("enhanced_image_url"),
             data.get("suggested_price_min"),
             data.get("suggested_price_max"),
+            final_price_val,
             data.get("artisan_id", "art-001"),
             data.get("artisan_name", "Artisan"),
             data.get("location", "India"),
